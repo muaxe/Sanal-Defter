@@ -338,6 +338,13 @@
     { words:['virgül'],                fn:()=>appendMark(',') },
   ];
   const MAX_PHRASE = 3;
+  // Bu kelimeler her zaman çok kelimeli bir komutun ilk kelimesi olabileceğinden,
+  // tek başlarına geldiklerinde devamı gelene kadar bekletilir.
+  const PREFIX_TRIGGERS = new Set(['çift','tek','parantez','noktalı','iki','üç','soru','ünlem','kısa','uzun','yeni']);
+  let pendingWords = [];
+  let pendingTimer = null;
+  let lastFinalIndex = -1;
+  let lastFinalTranscriptRaw = '';
 
   function labelFor(cmdWords){
     return cmdWords.join(' ');
@@ -352,32 +359,64 @@
     setTimeout(()=>{ if(div.parentNode) div.style.opacity = '0.35'; }, 4000);
   }
 
+  function tryMatchAt(words, i){
+    for(let len = Math.min(MAX_PHRASE, words.length - i); len >= 1; len--){
+      const slice = words.slice(i, i+len);
+      const cmd = COMMANDS.find(c => c.words.length === len && c.words.every((w,idx)=>w===slice[idx]));
+      if(cmd) return { cmd, len };
+    }
+    return null;
+  }
+
+  // pendingWords: henüz metne eklenmemiş, karar bekleyen kelimeler.
+  // Çok kelimeli bir komutun (örn. "çift tırnak aç") parçaları farklı
+  // final sonuçlarına bölünebildiği için, karar netleşene kadar burada tutulur.
+  function flushPending(force){
+    let i = 0;
+    let committedAny = false;
+    while(i < pendingWords.length){
+      const m = tryMatchAt(pendingWords, i);
+      if(m){
+        const before = manuscript.value;
+        m.cmd.fn();
+        addTag(labelFor(m.cmd.words), manuscript.value.slice(before.length).trim() || '↵');
+        i += m.len;
+        committedAny = true;
+        continue;
+      }
+      const w = pendingWords[i];
+      const remaining = pendingWords.length - i;
+      if(PREFIX_TRIGGERS.has(w) && remaining < MAX_PHRASE && !force){
+        break; // devamı gelebilir, henüz karar verme
+      }
+      appendWord(w);
+      committedAny = true;
+      i += 1;
+    }
+    pendingWords = pendingWords.slice(i);
+    if(committedAny){
+      manuscript.scrollTop = manuscript.scrollHeight;
+      saveManuscript();
+    }
+  }
+
+  function scheduleFlushTimeout(){
+    clearTimeout(pendingTimer);
+    pendingTimer = setTimeout(()=>{ flushPending(true); }, 1200);
+  }
+
   function processTranscript(raw){
-    const words = raw.trim().toLocaleLowerCase('tr-TR').split(/\s+/).filter(Boolean);
+    const norm = raw.trim().toLocaleLowerCase('tr-TR');
+    if(!norm) return;
+    // Chrome bazen aynı final metni art arda birden fazla kez gönderiyor; birebir tekrarı yok say
+    if(norm === lastFinalTranscriptRaw) return;
+    lastFinalTranscriptRaw = norm;
+    const words = norm.split(/\s+/).filter(Boolean);
     if(words.length === 0) return;
     pushUndo();
-    let i = 0;
-    while(i < words.length){
-      let matched = false;
-      for(let len = Math.min(MAX_PHRASE, words.length - i); len >= 1; len--){
-        const slice = words.slice(i, i+len);
-        const cmd = COMMANDS.find(c => c.words.length === len && c.words.every((w,idx)=>w===slice[idx]));
-        if(cmd){
-          const before = manuscript.value;
-          cmd.fn();
-          addTag(labelFor(cmd.words), manuscript.value.slice(before.length).trim() || '↵');
-          i += len;
-          matched = true;
-          break;
-        }
-      }
-      if(!matched){
-        appendWord(words[i]);
-        i += 1;
-      }
-    }
-    manuscript.scrollTop = manuscript.scrollHeight;
-    saveManuscript();
+    pendingWords = pendingWords.concat(words);
+    flushPending(false);
+    if(pendingWords.length > 0) scheduleFlushTimeout();
   }
 
   // ---- Persistence (window.storage) ----
@@ -414,12 +453,19 @@
     recognition.continuous = true;
     recognition.interimResults = true;
 
+    recognition.onstart = () => {
+      lastFinalIndex = -1;
+    };
+
     recognition.onresult = (event) => {
       let interim = '';
       for(let i = event.resultIndex; i < event.results.length; i++){
         const res = event.results[i];
         if(res.isFinal){
-          processTranscript(res[0].transcript);
+          if(i > lastFinalIndex){
+            processTranscript(res[0].transcript);
+            lastFinalIndex = i;
+          }
           interim = '';
         } else {
           interim += res[0].transcript;
@@ -443,6 +489,7 @@
     };
 
     recognition.onend = () => {
+      flushPending(true);
       if(shouldContinue){
         try{ recognition.start(); }
         catch(e){ setTimeout(()=>{ try{recognition.start();}catch(e2){} }, 300); }
